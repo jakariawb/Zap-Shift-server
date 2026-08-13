@@ -37,8 +37,10 @@ const verifyFBTken = async (req, res, next) => {
 const { initializeApp, cert } = require("firebase-admin/app");
 const admin = require("firebase-admin");
 
-const serviceAccount = require("./zap-shift-d9fad-firebase-adminsdk-fbsvc-74f86553c6.json");
 
+
+const decoded = Buffer.from(process.env.KEY_CONVET, 'base64').toString('utf8')
+const serviceAccount = JSON.parse(decoded);
 initializeApp({
     credential: cert(serviceAccount),
 });
@@ -181,41 +183,48 @@ async function run() {
 
         })
         app.get("/B_A_Rider/par-day-delivery", async (req, res) => {
-           try{
-             const riderEmail = req.query.email
-            if (!riderEmail) {
-                return res.status(400).send({ message: "email query param is required" });
-            }
-            const pipeline = [
-                {
-                    $match: {
-                        riderEmail: riderEmail,
-                        delevery_status:"Drop_up"
-                    }
+            try {
+                const riderEmail = req.query.email
+                if (!riderEmail) {
+                    return res.status(400).send({ message: "email query param is required" });
+                }
+                const pipeline = [
+                    {
+                        $match: {
+                            riderEmail: riderEmail,
+                            delevery_status: "Drop_up"
 
-                },
-                {
-                    $lookup:{
-                        from : "trackings",
-                        localField  : "trackingId",
-                        foreignField:"trackingId",
-                        as : "parcel_trackings"
-                    }
-                },
-                // {
-                //     $unwind: "$parcel_trackings"
-                // },
-                // {
-                //     $match : {
-                //         "parcel_trackings.status" : "Drop_up"
-                //     }
-                // }
-            ]
-            const result = await collectionDb.aggregate(pipeline).toArray()
-            res.send(result)
-           }catch(error){
-            console.log(error)
-           }
+                        }
+
+                    },
+                    {
+                        $lookup: {
+                            from: "trackings",
+                            localField: "trackingId",
+                            foreignField: "trackingId",
+                            as: "parcel_trackings"
+                        }
+                    },
+                    // {
+                    //     $unwind: "$parcel_trackings"
+                    // },
+                    
+                    //    { $match: {
+                    //         "parcel_trackings.delevery_status": "Drop_up"
+                    //     }},
+                    //     {
+                    //         $project:{
+                    //             parcel_trackings: 0
+                    //         }
+                    //     }
+                    
+                ]
+                const result = await collectionDb.aggregate(pipeline).toArray()
+                res.send(result)
+            } catch (error) {
+                console.log(error)
+                res.status(500).send({ message: "Something went wrong", error: error.message })
+            }
         })
         app.patch("/users/:id", verifyFBTken, verifyAdmin, async (req, res) => {
             const id = req.params.id;
@@ -372,7 +381,7 @@ async function run() {
 
                 }
                 logTracking(trackingId, delevery_status)
-               
+
             }
             res.send(result)
         })
@@ -595,7 +604,7 @@ async function run() {
             res.send(result)
         })
 
-        await client.db("admin").command({ ping: 1 });
+        // await client.db("admin").command({ ping: 1 });
         console.log("Pinged your deployment. You successfully connected to MongoDB!");
     } finally {
         // Ensures that the client will close when you finish/error
