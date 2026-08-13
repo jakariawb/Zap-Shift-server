@@ -81,7 +81,9 @@ async function run() {
         const riderCollection = myDB.collection("rider")
         const riderImageUrl = myDB.collection("photo")
         const B_A_Riders = myDB.collection("B_A_Riders")
+        const trackingsCollaction = myDB.collection("trackingsCollaction")
 
+        // await trackingsCollaction.createIndex({ trackingId: 1, status: 1 }, { unique: true });
         const verifyAdmin = async (req, res, next) => {
             const email = req.decoded.email;
 
@@ -95,22 +97,25 @@ async function run() {
 
             next();
         };
-        //B_A_Rider find data for get
-        // app.get("/B_A_Riders", async (req, res) => {
-        //     const { status, district, workStatus } = req.query
-        //     const query = {}
-        //     if (status) {
-        //         query.status = status;
-        //     }
-        //     if (district) {
-        //         query.district = district
-        //     }
-        //     if(workStatus){
-        //         query.workStatus = workStatus
-        //     }
-        //     const cursor = await B_A_Riders.find(query).sort({ createdAt: -1 }).toArray()
-        //     res.send(cursor)
-        // })
+        const logTracking = async (trackingId, status) => {
+            try {
+                const log = {
+                    trackingId,
+                    status,
+                    details: status.split("-").join(' '),
+                    creatdAt: new Date()
+                }
+                const result = await trackingsCollaction.insertOne(log)
+                return result
+            } catch (error) {
+                if (error.code === 11000) {
+                    console.log(`Duplicate tracking event skipped: ${trackingId} (${status})`)
+                    return
+                }
+                throw error
+            }
+        }
+
 
         app.get("/B_A_Riders", async (req, res) => {
             const { status, district, workStatus } = req.query
@@ -175,6 +180,43 @@ async function run() {
             }
 
         })
+        app.get("/B_A_Rider/par-day-delivery", async (req, res) => {
+           try{
+             const riderEmail = req.query.email
+            if (!riderEmail) {
+                return res.status(400).send({ message: "email query param is required" });
+            }
+            const pipeline = [
+                {
+                    $match: {
+                        riderEmail: riderEmail,
+                        delevery_status:"Drop_up"
+                    }
+
+                },
+                {
+                    $lookup:{
+                        from : "trackings",
+                        localField  : "trackingId",
+                        foreignField:"trackingId",
+                        as : "parcel_trackings"
+                    }
+                },
+                // {
+                //     $unwind: "$parcel_trackings"
+                // },
+                // {
+                //     $match : {
+                //         "parcel_trackings.status" : "Drop_up"
+                //     }
+                // }
+            ]
+            const result = await collectionDb.aggregate(pipeline).toArray()
+            res.send(result)
+           }catch(error){
+            console.log(error)
+           }
+        })
         app.patch("/users/:id", verifyFBTken, verifyAdmin, async (req, res) => {
             const id = req.params.id;
             const userRole = req.body.role;
@@ -224,6 +266,16 @@ async function run() {
             const userResult = await userCollection.insertOne(user)
             res.send(userResult)
         })
+        app.delete("/user/:id", async (req, res) => {
+            try {
+                const id = req.params.id
+                const query = { _id: new ObjectId(id) }
+                const result = await userCollection.deleteOne(query)
+                res.send(result)
+            } catch (error) {
+                console.log(error)
+            }
+        })
         app.get("/parcels", async (req, res) => {
             const query = {}
 
@@ -240,6 +292,7 @@ async function run() {
             const result = await cursor.toArray()
             res.send(result)
         })
+
         app.get("/parcels/rider", async (req, res) => {
             try {
                 const { riderEmail, delevery_status } = req.query
@@ -247,8 +300,12 @@ async function run() {
                 if (riderEmail) {
                     query.riderEmail = riderEmail
                 }
-                if (delevery_status) {
-                    query.delevery_status = {$nin:["Drop_up"]}
+                if (delevery_status !== "Drop_up") {
+                    query.delevery_status = { $nin: ["Drop_up"] }
+                }
+                else {
+
+                    query.delevery_status = delevery_status
                 }
                 const cursor = await collectionDb.find(query)
                 const result = await cursor.toArray()
@@ -270,38 +327,55 @@ async function run() {
         app.post("/parcels", async (req, res) => {
             const parcel = req.body;
             //parcel creatad time
+            const trackingId = generateTrackingId()
             parcel.creatdAt = new Date()
-
+            parcel.trackingId = trackingId
+            logTracking(trackingId, "parcel_tracking")
             const result = await collectionDb.insertOne(parcel)
             res.send(result)
         })
+        app.get("/parcel/delevery_status/status", async (req, res) => {
+            const pipeline = [
+                {
+                    $group: {
+                        _id: "$delevery_status",
+                        count: { $sum: 1 }
+                    }
+                }
+            ]
+            const pipelineResult = await collectionDb.aggregate(pipeline).toArray()
+            res.send(pipelineResult)
+        })
 
-        app.patch("/parcels/:id/status"  , async (req , res)=>{
-            const {delevery_status} = req.body;
-            const query = {_id : new ObjectId(req.params.id)}
+        app.patch("/parcels/:id/status", async (req, res) => {
+            const { delevery_status, trackingId } = req.body;
+            const query = { _id: new ObjectId(req.params.id) }
             console.log(query)
             const updateStatus = {
-                $set : {
-                    delevery_status : delevery_status
-                }   
-            }
-            const result = await collectionDb.updateOne(query , updateStatus)
-            
-
-            if(delevery_status==="Drop_up"){
-                const parcel = await collectionDb.findOne(query)
-                if(parcel?.riderId){
-                    const riderQuery = {_id : new ObjectId(parcel.riderId)}
-                    const updateRiderWorkStatus = {
-                        $set :{
-                            workStatus : "available" 
-                        }
-                    }
-                    const result = await B_A_Riders.updateOne(riderQuery , updateRiderWorkStatus)
-                    res.send(result)
+                $set: {
+                    delevery_status: delevery_status
                 }
             }
-        }) 
+            const result = await collectionDb.updateOne(query, updateStatus)
+
+
+            if (delevery_status === "Drop_up") {
+                const parcel = await collectionDb.findOne(query)
+                if (parcel?.riderId) {
+                    const riderQuery = { _id: new ObjectId(parcel.riderId) }
+                    const updateRiderWorkStatus = {
+                        $set: {
+                            workStatus: "available"
+                        }
+                    }
+                    await B_A_Riders.updateOne(riderQuery, updateRiderWorkStatus)
+
+                }
+                logTracking(trackingId, delevery_status)
+               
+            }
+            res.send(result)
+        })
 
         app.delete("/parcels/:id", async (req, res) => {
             const id = req.params.id;
@@ -312,31 +386,39 @@ async function run() {
         })
         // parce patch
         app.patch("/parcels/assign/:id", async (req, res) => {
-            const { riderId, riderName, riderEmail, riderPhone } = req.body;
-            const id = req.params.id
-            const query = { _id: new ObjectId(id) }
-            const ParcelUpdateDoc = {
-                $set: {
-                    delevery_status: "delevery-assigned",
-                    riderId: riderId,
-                    riderName: riderName,
-                    riderEmail: riderEmail,
-                    riderPhone: riderPhone
+            try {
+                const { riderId, riderName, riderEmail, riderPhone } = req.body;
+                const id = req.params.id
+                const query = { _id: new ObjectId(id) }
+                const parcel = await collectionDb.findOne(query)
+                const trackingId = parcel.trackingId
+                const ParcelUpdateDoc = {
+                    $set: {
+                        delevery_status: "delevery-assigned",
+                        riderId: riderId,
+                        riderName: riderName,
+                        riderEmail: riderEmail,
+                        riderPhone: riderPhone,
+                        // trackingId: trackingId 
+                    }
                 }
+                const parcelUpdateResultInfo = await collectionDb.updateOne(query, ParcelUpdateDoc)
+
+                console.log(parcelUpdateResultInfo)
+                //upadate rider data 
+                const riderQuery = { _id: new ObjectId(riderId) }
+                const updateRiderDoc = {
+
+                    $set: { workStatus: "in-very" }
+
+                }
+                const riderDataUpdateResult = await B_A_Riders.updateOne(riderQuery, updateRiderDoc)
+                console.log(riderDataUpdateResult)
+                logTracking(trackingId, "delevery-assigned")
+                res.send(riderDataUpdateResult)
+            } catch (error) {
+                console.log(error, "all function not run")
             }
-            const parcelUpdateResultInfo = await collectionDb.updateOne(query, ParcelUpdateDoc)
-
-            console.log(parcelUpdateResultInfo)
-            //upadate rider data 
-            const riderQuery = { _id: new ObjectId(riderId) }
-            const updateRiderDoc = {
-
-                $set: { workStatus: "in-very" }
-
-            }
-            const riderDataUpdateResult = await B_A_Riders.updateOne(riderQuery, updateRiderDoc)
-            console.log(riderDataUpdateResult)
-            res.send(riderDataUpdateResult)
         })
 
         // parcel payment
@@ -355,6 +437,7 @@ async function run() {
                                 product_data: {
                                     name: paymentInfo.parcelName,
 
+
                                 }
                             },
                             // Provide the exact Price ID (for example, price_1234) of the product you want to sell
@@ -364,6 +447,9 @@ async function run() {
                     mode: 'payment',
                     metadata: {
                         parcelId: paymentInfo.parcelId,
+                        trackingId: paymentInfo.trackingId
+
+
                     },
 
                     customer_email: paymentInfo.senderEmail,
@@ -409,23 +495,27 @@ async function run() {
                 if (paymentExist) {
                     return res.send({
                         message: "Payment already completed",
-                        trackingId,
+                        transactionId,
+                        trackingId: paymentExist.trackingId
+
                     })
                 }
+
+                const trackingId = session.metadata.trackingId;
                 if (session.payment_status === "paid") {
                     const parcelId = session.metadata.parcelId;
 
                     const filter = { _id: new ObjectId(parcelId) };
-                    const trackingId = generateTrackingId();
+
                     const updateDoc = {
                         $set: {
                             payment_status: "paid",
                             delevery_status: "pending",
-                            trackingId: trackingId,
+
                         },
                     };
                     const result = await collectionDb.updateOne(filter, updateDoc);
-
+                    logTracking(trackingId, 'pending')
                     const sessionPaymentInfo = {
                         parcelId: session.metadata.parcelId,
                         customerEmail: session.customer_email,
@@ -439,7 +529,7 @@ async function run() {
                         paidAt: new Date(),
                         trackingId: trackingId,
                     };
-                    console.log("section stripe hello", sessionPaymentInfo);
+                    logTracking(trackingId, "parcel_paid")
                     const paymentResult = await paymentCollectionInfo.insertOne(sessionPaymentInfo);
 
 
@@ -456,9 +546,6 @@ async function run() {
                 }
 
 
-                // return res.status(400).send({
-                //     message: "Payment not completed",
-                // });
 
             } catch (error) {
                 console.error("Payment Route Error:", error);
@@ -469,113 +556,42 @@ async function run() {
             }
         });
 
-        // app.patch("/payment-section", async (req, res) => {
-        //     const section = req.query.section;
+        // app.post("/create-checkout-session", async (req, res) => {
+        //     const paymentInfo = req.body;
+        //     const payment = parseInt(paymentInfo.cost) * 100;
+        //     const session = await stripe.checkout.sessions.create({
+        //         line_items: [
+        //             {
+        //                 // Provide the exact Price ID (for example, price_1234) of the product you want to sell
+        //                 price_data: {
+        //                     currency: 'usd',
+        //                     unit_amount: payment,
+        //                     product_data: {
+        //                         name: paymentInfo.parcelName
+        //                     }
 
-        //     // success id thaka dada loade kora hoica 
-        //     const session = await stripe.checkout.sessions.retrieve(section);
-
-
-        //     if (session.payment_status === "paid") {
-        //         const parcelId = session.metadata.parcelId;
-        //         const filter = { _id: new ObjectId(parcelId) },
-        //             updateDoc = {
-        //                 $set: {
-        //                     payment_status: "paid",
-        //                     trakingId: generateTrackingId(),
-        //                 }
-        //             }
-        //         const result = await collectionDb.updateOne(filter, updateDoc)
-        //         const sessionPaymentInfo = {
-        //             parcelId: session.metadata.parcelId,
-        //             customerEmail: session.customer_email,
-        //             expiresAt: session.expires_at,
-        //             metadata: session.metadata.parcelId,
-        //             paymentIntent: session.payment_intent,
-        //             paymentMethodTypes: session.payment_method_types,
-        //             currency: session.currency,
-        //             paymentStatus: session.payment_status,
-        //             paidAt: new Date(),
-
-        //         }
-        //         console.log("section stripe hello", sessionPaymentInfo)
-        //         if (session.payment_status === "paid") {
-        //             const paymentResult = await paymentCollectionInfo.insertOne(sessionPaymentInfo)
-        //             console.log("paymentResult", paymentResult)
-        //             res.send({
-        //                 paymentResult,
-        //                 modifyParcel: result,
-        //             });
-        //         }
-
-        //     }
+        //                 },
+        //                 quantity: 1,
+        //             },
+        //         ],
+        //         customer_email: paymentInfo.senderEmail,
+        //         mode: 'payment',
+        //         success_url: `${process.env.YOUR_DOMAIN}/dashboard/payment-success`,
+        //         cancel_url: `${process.env.YOUR_DOMAIN}/dashboard/payment-censel`,
+        //     });
+        //     res.send({ url: session.url })
 
         // })
 
-        // paid info 1
-
-        app.post("/create-checkout-session", async (req, res) => {
-            const paymentInfo = req.body;
-            const payment = parseInt(paymentInfo.cost) * 100;
-            const session = await stripe.checkout.sessions.create({
-                line_items: [
-                    {
-                        // Provide the exact Price ID (for example, price_1234) of the product you want to sell
-                        price_data: {
-                            currency: 'usd',
-                            unit_amount: payment,
-                            product_data: {
-                                name: paymentInfo.parcelName
-                            }
-
-                        },
-                        quantity: 1,
-                    },
-                ],
-                customer_email: paymentInfo.senderEmail,
-                mode: 'payment',
-                success_url: `${process.env.YOUR_DOMAIN}/dashboard/payment-success`,
-                cancel_url: `${process.env.YOUR_DOMAIN}/dashboard/payment-censel`,
-            });
-            res.send({ url: session.url })
-
-        })
-        // rider data post
-
-        app.post("/rider", async (req, res) => {
-            const rider = req.body;
-            // const existingRider = await riderCollection.findOne({
-            //     email: rider.email
-
-            // })
-            // console.log(existingRider)
-            // if (existingRider) {
-            //     return res.status(400).send({ message: "You have already submitted an application." })
-            // }
-            const result = await riderCollection.insertOne(rider)
-            res.send(result)
-        })
-        //rider data get
-        app.get("/rider", async (req, res) => {
-
-            const result = await riderCollection.findOne();
-            console.log("result", result)
-            res.send(result)
-        })
 
 
-        //post rider photo url
 
-        app.post("/riderphoto", async (req, res) => {
-            const photo = req.body;
-            const result = await riderImageUrl.insertOne(photo)
-            res.send(result)
-        })
-        app.get("/riderPhoto", async (req, res) => {
-            // console.log()
-            const email = req.query.email;
-            const result = await riderImageUrl.findOne({ email })
-            console.log("result", result)
+        // parcel racking id gate
+
+        app.get("/tracking/:id/log", async (req, res) => {
+            const trackingId = req.params.id
+            const query = { trackingId }
+            const result = await trackingsCollaction.find(query).toArray()
             res.send(result)
         })
 
