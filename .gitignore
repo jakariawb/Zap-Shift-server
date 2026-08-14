@@ -4,3 +4,6 @@ node_modules
 firebase-base64.txt
 temp_key.txt
 *.json
+# RJGPLVFF
+.vercel
+.env*
