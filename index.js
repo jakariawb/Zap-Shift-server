@@ -13,20 +13,22 @@ app.use(express.json())
 // token verify and send client side//
 
 const verifyFBTken = async (req, res, next) => {
-    console.log(req.headers.authorization)
     const token = req.headers.authorization
-    if (!token) {
+    if (!token || !token.startsWith("Bearer ")) {
         return res.status(401).send({ message: "unauthorized access" })
     }
     try {
         const idToken = token.split(' ')[1]
+        if (!idToken) {
+            return res.status(401).send({ message: "unauthorized access" })
+        }
         const decoded = await getAuth().verifyIdToken(idToken)
 
         req.decoded = decoded;
-        res.decoded_email = decoded.email
+        req.decoded_email = decoded.email
     }
     catch (err) {
-        console.log("verify errpr", err)
+        console.log("verify error", err)
         return res.status(401).send({ message: "unauthorized access" })
     }
     next()
@@ -38,11 +40,13 @@ const verifyFBTken = async (req, res, next) => {
 const { initializeApp, cert } = require("firebase-admin/app");
 const admin = require("firebase-admin");
 
-const decoded = Buffer.from(process.env.KEY_CONVET, 'base64').toString('utf8')
-const serviceAccount = JSON.parse(decoded);
-
 // avoid re-initializing firebase app on every cold start / hot reload
 if (!admin.apps.length) {
+    if (!process.env.KEY_CONVET) {
+        throw new Error("Missing KEY_CONVET environment variable");
+    }
+    const decoded = Buffer.from(process.env.KEY_CONVET, 'base64').toString('utf8')
+    const serviceAccount = JSON.parse(decoded);
     initializeApp({
         credential: cert(serviceAccount),
     });
@@ -85,13 +89,23 @@ let connectingPromise = null;
 async function ensureDBConnected() {
     if (isConnected) return;
     if (!connectingPromise) {
-        connectingPromise = client.connect().then(() => {
-            isConnected = true;
-            console.log("Pinged your deployment. You successfully connected to MongoDB!");
-        });
+        connectingPromise = client
+            .connect()
+            .then(() => {
+                isConnected = true;
+                console.log("Pinged your deployment. You successfully connected to MongoDB!");
+            })
+            .catch((err) => {
+                connectingPromise = null;
+                throw err;
+            });
     }
     await connectingPromise;
 }
+
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const isValidObjectId = (id) => ObjectId.isValid(id);
 
 // this runs before every request and waits for MongoDB to be ready
 app.use(async (req, res, next) => {
@@ -105,17 +119,25 @@ app.use(async (req, res, next) => {
 });
 
 const verifyAdmin = async (req, res, next) => {
-    const email = req.decoded.email;
+    try {
+        const email = req.decoded?.email;
+        if (!email) {
+            return res.status(401).send({ message: "unauthorized access" });
+        }
 
-    const user = await userCollection.findOne({ email });
+        const user = await userCollection.findOne({ email });
 
-    if (!user || user.role !== "admin") {
-        return res.status(403).send({
-            message: "Forbidden Access"
-        });
+        if (!user || user.role !== "admin") {
+            return res.status(403).send({
+                message: "Forbidden Access"
+            });
+        }
+
+        next();
+    } catch (error) {
+        console.error("verifyAdmin error:", error);
+        res.status(500).send({ message: "Internal server error" });
     }
-
-    next();
 };
 
 const logTracking = async (trackingId, status) => {
@@ -138,68 +160,105 @@ const logTracking = async (trackingId, status) => {
 }
 
 app.get("/B_A_Riders", async (req, res) => {
-    const { status, district, workStatus } = req.query
-    const query = {}
+    try {
+        const { status, district, workStatus } = req.query
+        const query = {}
 
-    if (status) {
-        query.status = status;
-    }
-    if (district) {
-        query.district = { $regex: `^${district}$`, $options: 'i' } // case-insensitive exact match
-    }
-    if (workStatus) {
-        query.workStatus = workStatus
-    }
+        if (status) {
+            query.status = status;
+        }
+        if (district) {
+            query.district = { $regex: `^${escapeRegex(district)}$`, $options: 'i' } // case-insensitive exact match
+        }
+        if (workStatus) {
+            query.workStatus = workStatus
+        }
 
-    const cursor = await B_A_Riders.find(query).sort({ createdAt: -1 }).toArray()
-    res.send(cursor)
+        const cursor = await B_A_Riders.find(query).sort({ createdAt: -1 }).toArray()
+        res.send(cursor)
+    } catch (error) {
+        console.error("GET /B_A_Riders error:", error);
+        res.status(500).send({ message: "Failed to fetch riders", error: error.message });
+    }
 })
 
 //B_A_Rider ete acction
 app.delete("/B_A_Riders/:id", async (req, res) => {
-    const id = req.params.id;
-    const query = { _id: new ObjectId(id) }
-    const ruselt = await B_A_Riders.deleteOne(query)
-    res.send(ruselt)
+    try {
+        const id = req.params.id;
+        if (!isValidObjectId(id)) {
+            return res.status(400).send({ message: "Invalid rider id" });
+        }
+        const query = { _id: new ObjectId(id) }
+        const ruselt = await B_A_Riders.deleteOne(query)
+        res.send(ruselt)
+    } catch (error) {
+        console.error("DELETE /B_A_Riders/:id error:", error);
+        res.status(500).send({ message: "Failed to delete rider", error: error.message });
+    }
 })
 
 //B_A_Rider Data post
 
 app.post("/B_A_Rider", async (req, res) => {
-    const riderData = req.body;
-    riderData.status = "pending"
-    const result = await B_A_Riders.insertOne(riderData);
-    console.log(result)
-    res.send(result);
+    try {
+        const riderData = { ...req.body };
+        riderData.status = "pending";
+        riderData.createdAt = riderData.createdAt || new Date();
+        const result = await B_A_Riders.insertOne(riderData);
+        console.log(result)
+        res.send(result);
+    } catch (error) {
+        console.error("POST /B_A_Rider error:", error);
+        res.status(500).send({ message: "Failed to create rider application", error: error.message });
+    }
 })
 //B_A_Rider data update
-app.patch("/B_A_Riderss/:id", verifyFBTken, async (req, res) => {
-    const status = req.body.status;
-    const id = req.params.id;
-    const query = { _id: new ObjectId(id) };
-    const updateDoc = {
-        $set: {
-            status: status,
-            workStatus: "available"
+const handleRiderStatusUpdate = async (req, res) => {
+    try {
+        const status = req.body.status;
+        const id = req.params.id;
+        if (!isValidObjectId(id)) {
+            return res.status(400).send({ message: "Invalid rider id" });
         }
-    }
-    const result = await B_A_Riders.updateOne(query, updateDoc);
-    if (status === "approved") {
-        const email = req.body.email;
-        console.log("email", email)
-        const query = { email }
-        const updateDoc = {
-            $set: {
-                role: "rider"
+        if (!status) {
+            return res.status(400).send({ message: "status is required" });
+        }
+        const query = { _id: new ObjectId(id) };
+        const setFields = { status };
+        if (status === "approved") {
+            setFields.workStatus = "available";
+        }
+        const updateDoc = { $set: setFields };
+        const result = await B_A_Riders.updateOne(query, updateDoc);
+
+        let userResult = null;
+        if (status === "approved") {
+            let email = req.body.email;
+            if (!email) {
+                const rider = await B_A_Riders.findOne(query);
+                email = rider?.email;
             }
-
+            if (email) {
+                userResult = await userCollection.updateOne(
+                    { email },
+                    { $set: { role: "rider" } }
+                );
+            }
         }
-        const userResult = await userCollection.updateOne(query, updateDoc)
 
-        res.send(result, userResult);
+        return res.send({
+            ...result,
+            ...(userResult ? { userResult } : {})
+        });
+    } catch (error) {
+        console.error("PATCH /B_A_Riderss/:id error:", error);
+        return res.status(500).send({ message: "Failed to update rider status", error: error.message });
     }
+};
+app.patch("/B_A_Riderss/:id", verifyFBTken, handleRiderStatusUpdate);
+app.patch("/B_A_Riders/:id", verifyFBTken, handleRiderStatusUpdate);
 
-})
 app.get("/B_A_Rider/par-day-delivery", async (req, res) => {
     try {
         const riderEmail = req.query.email
@@ -217,7 +276,7 @@ app.get("/B_A_Rider/par-day-delivery", async (req, res) => {
             },
             {
                 $lookup: {
-                    from: "trackings",
+                    from: "trackingsCollaction",
                     localField: "trackingId",
                     foreignField: "trackingId",
                     as: "parcel_trackings"
@@ -232,77 +291,116 @@ app.get("/B_A_Rider/par-day-delivery", async (req, res) => {
     }
 })
 app.patch("/users/:id", verifyFBTken, verifyAdmin, async (req, res) => {
-    const id = req.params.id;
-    const userRole = req.body.role;
-    const filter = { _id: new ObjectId(id) }
-    const userRoleInfo = {
-        $set: {
-            role: userRole
+    try {
+        const id = req.params.id;
+        if (!isValidObjectId(id)) {
+            return res.status(400).send({ message: "Invalid user id" });
         }
+        const userRole = req.body.role;
+        if (!userRole) {
+            return res.status(400).send({ message: "role is required" });
+        }
+        const filter = { _id: new ObjectId(id) }
+        const userRoleInfo = {
+            $set: {
+                role: userRole
+            }
+        }
+        const result = await userCollection.updateOne(filter, userRoleInfo)
+        console.log("user role update result", result)
+        res.send(result)
+    } catch (error) {
+        console.error("PATCH /users/:id error:", error);
+        res.status(500).send({ message: "Failed to update user role", error: error.message });
     }
-    const result = await userCollection.updateOne(filter, userRoleInfo)
-    console.log("user role update result", result)
-    res.send(result)
 })
 app.get("/users/:email/role", async (req, res) => {
-    const email = req.params.email;
-    const query = { email }
-    const user = await userCollection.findOne(query)
-    res.send({ role: user?.role || "user" })
+    try {
+        const email = req.params.email;
+        const query = { email }
+        const user = await userCollection.findOne(query)
+        res.send({ role: user?.role || "user" })
+    } catch (error) {
+        console.error("GET /users/:email/role error:", error);
+        res.status(500).send({ message: "Failed to fetch user role", error: error.message });
+    }
 })
 // user data get for admin and user
 app.get("/users", verifyFBTken, async (req, res) => {
-    const searchText = req.query.searchText
-    const query = {}
-    if (searchText) {
-        query.$or = [
-            { displayName: { $regex: searchText, $options: "i" } },
-            { email: { $regex: searchText, $options: 'i' } }
-        ]
-    }
+    try {
+        const searchText = req.query.searchText
+        const query = {}
+        if (searchText) {
+            const safeSearch = escapeRegex(searchText);
+            query.$or = [
+                { displayName: { $regex: safeSearch, $options: "i" } },
+                { email: { $regex: safeSearch, $options: 'i' } }
+            ]
+        }
 
-    const cursor = userCollection.find(query)
-    const result = await cursor.toArray()
-    res.send(result)
+        const cursor = userCollection.find(query)
+        const result = await cursor.toArray()
+        res.send(result)
+    } catch (error) {
+        console.error("GET /users error:", error);
+        res.status(500).send({ message: "Failed to fetch users", error: error.message });
+    }
 })
 // user Collection
 app.post("/user", async (req, res) => {
-    const user = req.body
-    user.role = 'user'
-    const email = user.email
-    const userExists = await userCollection.findOne({ email })
+    try {
+        const user = { ...req.body }
+        user.role = 'user'
+        const email = user.email
+        if (!email) {
+            return res.status(400).send({ message: "email is required" });
+        }
+        const userExists = await userCollection.findOne({ email })
 
-    if (userExists) {
-        return res.send({ message: "user all ready exist" })
+        if (userExists) {
+            return res.send({ message: "user all ready exist" })
+        }
+        const userResult = await userCollection.insertOne(user)
+        res.send(userResult)
+    } catch (error) {
+        console.error("POST /user error:", error);
+        res.status(500).send({ message: "Failed to create user", error: error.message });
     }
-    const userResult = await userCollection.insertOne(user)
-    res.send(userResult)
 })
 app.delete("/user/:id", async (req, res) => {
     try {
         const id = req.params.id
+        if (!isValidObjectId(id)) {
+            return res.status(400).send({ message: "Invalid user id" });
+        }
         const query = { _id: new ObjectId(id) }
         const result = await userCollection.deleteOne(query)
         res.send(result)
     } catch (error) {
         console.log(error)
+        res.status(500).send({ message: "Failed to delete user", error: error.message });
     }
 })
 app.get("/parcels", async (req, res) => {
-    const query = {}
+    try {
+        const query = {}
 
-    const { email, delevery_status } = req.query;
+        const { email, delevery_status } = req.query;
 
-    if (email) {
-        query.senderEmail = email
+        if (email) {
+            query.senderEmail = email
+        }
+        if (delevery_status) {
+            query.delevery_status = delevery_status
+        }
+        const options = { sort: { creatdAt: -1 } }
+        const cursor = collectionDb.find(query, options)
+        const result = await cursor.toArray()
+        res.send(result)
+    } catch (error) {
+        console.error("GET /parcels error:", error);
+        res.status(500).send({ message: "Failed to fetch parcels", error: error.message });
     }
-    if (delevery_status) {
-        query.delevery_status = delevery_status
-    }
-    const options = { sort: { creatdAt: -1 } }
-    const cursor = collectionDb.find(query, options)
-    const result = await cursor.toArray()
-    res.send(result)
 })
 
 app.get("/parcels/rider", async (req, res) => {
@@ -319,61 +417,84 @@ app.get("/parcels/rider", async (req, res) => {
 
             query.delevery_status = delevery_status
         }
-        const cursor = await collectionDb.find(query)
+        const cursor = collectionDb.find(query)
         const result = await cursor.toArray()
         res.send(result)
     } catch (error) {
-        res.status(403).send({ message: "hello" })
+        res.status(500).send({ message: "Failed to fetch rider parcels", error: error.message })
     }
 
 }
 
 )
 app.get('/parcels/:id', async (req, res) => {
-    const id = req.params.id
-    const query = { _id: new ObjectId(id) }
-    const result = await collectionDb.findOne(query)
-    res.send(result)
+    try {
+        const id = req.params.id
+        if (!isValidObjectId(id)) {
+            return res.status(400).send({ message: "Invalid parcel id" });
+        }
+        const query = { _id: new ObjectId(id) }
+        const result = await collectionDb.findOne(query)
+        res.send(result)
+    } catch (error) {
+        console.error("GET /parcels/:id error:", error);
+        res.status(500).send({ message: "Failed to fetch parcel", error: error.message });
+    }
 })
 
 app.post("/parcels", async (req, res) => {
-    const parcel = req.body;
-    //parcel creatad time
-    const trackingId = generateTrackingId()
-    parcel.creatdAt = new Date()
-    parcel.trackingId = trackingId
-    logTracking(trackingId, "parcel_tracking")
-    const result = await collectionDb.insertOne(parcel)
-    res.send(result)
+    try {
+        const parcel = { ...req.body };
+        //parcel creatad time
+        const trackingId = generateTrackingId()
+        parcel.creatdAt = new Date()
+        parcel.trackingId = trackingId
+        const result = await collectionDb.insertOne(parcel)
+        await logTracking(trackingId, "parcel_tracking")
+        res.send(result)
+    } catch (error) {
+        console.error("POST /parcels error:", error);
+        res.status(500).send({ message: "Failed to create parcel", error: error.message });
+    }
 })
 app.get("/parcel/delevery_status/status", async (req, res) => {
-    const pipeline = [
-        {
-            $group: {
-                _id: "$delevery_status",
-                count: { $sum: 1 }
+    try {
+        const pipeline = [
+            {
+                $group: {
+                    _id: "$delevery_status",
+                    count: { $sum: 1 }
+                }
             }
-        }
-    ]
-    const pipelineResult = await collectionDb.aggregate(pipeline).toArray()
-    res.send(pipelineResult)
+        ]
+        const pipelineResult = await collectionDb.aggregate(pipeline).toArray()
+        res.send(pipelineResult)
+    } catch (error) {
+        console.error("GET /parcel/delevery_status/status error:", error);
+        res.status(500).send({ message: "Failed to fetch delivery stats", error: error.message });
+    }
 })
 
 app.patch("/parcels/:id/status", async (req, res) => {
-    const { delevery_status, trackingId } = req.body;
-    const query = { _id: new ObjectId(req.params.id) }
-    console.log(query)
-    const updateStatus = {
-        $set: {
-            delevery_status: delevery_status
+    try {
+        const { delevery_status, trackingId } = req.body;
+        const id = req.params.id;
+        if (!isValidObjectId(id)) {
+            return res.status(400).send({ message: "Invalid parcel id" });
         }
-    }
-    const result = await collectionDb.updateOne(query, updateStatus)
-
-
-    if (delevery_status === "Drop_up") {
+        if (!delevery_status) {
+            return res.status(400).send({ message: "delevery_status is required" });
+        }
+        const query = { _id: new ObjectId(id) }
+        const updateStatus = {
+            $set: {
+                delevery_status: delevery_status
+            }
+        }
+        const result = await collectionDb.updateOne(query, updateStatus)
         const parcel = await collectionDb.findOne(query)
-        if (parcel?.riderId) {
+
+        if (delevery_status === "Drop_up" && parcel?.riderId && isValidObjectId(parcel.riderId)) {
             const riderQuery = { _id: new ObjectId(parcel.riderId) }
             const updateRiderWorkStatus = {
                 $set: {
@@ -381,28 +502,48 @@ app.patch("/parcels/:id/status", async (req, res) => {
                 }
             }
             await B_A_Riders.updateOne(riderQuery, updateRiderWorkStatus)
-
         }
-        logTracking(trackingId, delevery_status)
 
+        const resolvedTrackingId = trackingId || parcel?.trackingId;
+        if (resolvedTrackingId) {
+            await logTracking(resolvedTrackingId, delevery_status)
+        }
+
+        res.send(result)
+    } catch (error) {
+        console.error("PATCH /parcels/:id/status error:", error);
+        res.status(500).send({ message: "Failed to update parcel status", error: error.message });
     }
-    res.send(result)
 })
 
 app.delete("/parcels/:id", async (req, res) => {
-    const id = req.params.id;
-    const result = await collectionDb.deleteOne({
-        _id: new ObjectId(id),
-    })
-    res.send(result)
+    try {
+        const id = req.params.id;
+        if (!isValidObjectId(id)) {
+            return res.status(400).send({ message: "Invalid parcel id" });
+        }
+        const result = await collectionDb.deleteOne({
+            _id: new ObjectId(id),
+        })
+        res.send(result)
+    } catch (error) {
+        console.error("DELETE /parcels/:id error:", error);
+        res.status(500).send({ message: "Failed to delete parcel", error: error.message });
+    }
 })
 // parce patch
 app.patch("/parcels/assign/:id", async (req, res) => {
     try {
         const { riderId, riderName, riderEmail, riderPhone } = req.body;
         const id = req.params.id
+        if (!isValidObjectId(id) || !isValidObjectId(riderId)) {
+            return res.status(400).send({ message: "Invalid parcel or rider id" });
+        }
         const query = { _id: new ObjectId(id) }
         const parcel = await collectionDb.findOne(query)
+        if (!parcel) {
+            return res.status(404).send({ message: "Parcel not found" });
+        }
         const trackingId = parcel.trackingId
         const ParcelUpdateDoc = {
             $set: {
@@ -425,10 +566,13 @@ app.patch("/parcels/assign/:id", async (req, res) => {
         }
         const riderDataUpdateResult = await B_A_Riders.updateOne(riderQuery, updateRiderDoc)
         console.log(riderDataUpdateResult)
-        logTracking(trackingId, "delevery-assigned")
+        if (trackingId) {
+            await logTracking(trackingId, "delevery-assigned")
+        }
         res.send(riderDataUpdateResult)
     } catch (error) {
         console.log(error, "all function not run")
+        res.status(500).send({ message: "Failed to assign rider", error: error.message })
     }
 })
 
@@ -436,7 +580,10 @@ app.patch("/parcels/assign/:id", async (req, res) => {
 app.post('/create-payment-session', async (req, res) => {
     try {
         const paymentInfo = req.body;
-        const payAmount = parseInt(paymentInfo.cost) * 100;
+        const payAmount = Math.round(Number(paymentInfo.cost) * 100);
+        if (!Number.isFinite(payAmount) || payAmount <= 0) {
+            return res.status(400).send({ message: "Invalid payment cost" });
+        }
 
         const session = await stripe.checkout.sessions.create({
             line_items: [
@@ -472,48 +619,62 @@ app.post('/create-payment-session', async (req, res) => {
         res.send({ url: session.url })
     } catch (error) {
         console.log(error)
+        res.status(500).send({ message: "Failed to create payment session", error: error.message })
     }
 })
 // payment api and token verify
 app.get("/paymentSuccess", verifyFBTken, async (req, res) => {
-    const email = req.query.email;
-    const query = {}
-    console.log(req.headers)
-    if (email) {
-        query.customerEmail = email;
+    try {
+        const email = req.query.email;
+        const query = {}
+        if (email) {
+            query.customerEmail = email;
 
-        //check email address
+            //check email address
 
-        if (email !== req.decoded.email) {
-            return res.status(403).send({ message: "your are not a valide parsone" })
+            if (email !== req.decoded.email) {
+                return res.status(403).send({ message: "your are not a valide parsone" })
+            }
         }
+        const cursor = paymentCollectionInfo.find(query);
+        const result = await cursor.toArray();
+        res.send(result)
+    } catch (error) {
+        console.error("GET /paymentSuccess error:", error);
+        res.status(500).send({ message: "Failed to fetch payment history", error: error.message });
     }
-    const cursor = paymentCollectionInfo.find(query);
-    const result = await cursor.toArray();
-    res.send(result)
 })
 
 app.patch("/payment-section", async (req, res) => {
     try {
         const section = req.query.section;
+        if (!section) {
+            return res.status(400).send({ message: "Session id is required" });
+        }
 
         const session = await stripe.checkout.sessions.retrieve(section);
         const transactionId = session.payment_intent;
-        const query = { transactionId: transactionId }
-        const paymentExist = await paymentCollectionInfo.findOne(query)
+        if (transactionId) {
+            const paymentExist = await paymentCollectionInfo.findOne({
+                $or: [{ transactionId }, { paymentIntent: transactionId }]
+            });
 
-        if (paymentExist) {
-            return res.send({
-                message: "Payment already completed",
-                transactionId,
-                trackingId: paymentExist.trackingId
-
-            })
+            if (paymentExist) {
+                return res.send({
+                    message: "Payment already completed",
+                    transactionId,
+                    paymentIntent: transactionId,
+                    trackingId: paymentExist.trackingId
+                });
+            }
         }
 
-        const trackingId = session.metadata.trackingId;
+        const trackingId = session.metadata?.trackingId;
         if (session.payment_status === "paid") {
-            const parcelId = session.metadata.parcelId;
+            const parcelId = session.metadata?.parcelId;
+            if (!isValidObjectId(parcelId)) {
+                return res.status(400).send({ message: "Invalid parcel id in session metadata" });
+            }
 
             const filter = { _id: new ObjectId(parcelId) };
 
@@ -525,12 +686,15 @@ app.patch("/payment-section", async (req, res) => {
                 },
             };
             const result = await collectionDb.updateOne(filter, updateDoc);
-            logTracking(trackingId, 'pending')
+            if (trackingId) {
+                await logTracking(trackingId, 'pending')
+            }
             const sessionPaymentInfo = {
-                parcelId: session.metadata.parcelId,
+                parcelId: parcelId,
                 customerEmail: session.customer_email,
                 expiresAt: session.expires_at,
-                metadata: session.metadata.parcelId,
+                metadata: parcelId,
+                transactionId: transactionId,
                 paymentIntent: session.payment_intent,
                 paymentMethodTypes: session.payment_method_types,
                 currency: session.currency,
@@ -539,23 +703,29 @@ app.patch("/payment-section", async (req, res) => {
                 paidAt: new Date(),
                 trackingId: trackingId,
             };
-            logTracking(trackingId, "parcel_paid")
+            if (trackingId) {
+                await logTracking(trackingId, "parcel_paid")
+            }
             const paymentResult = await paymentCollectionInfo.insertOne(sessionPaymentInfo);
 
 
-            res.send({
+            return res.send({
                 paymentResult,
                 trackingId: trackingId,
                 modifyParcel: result,
                 paymentIntent: session.payment_intent,
+                transactionId,
                 customerEmail: session.customer_email,
-                parcelId: session.metadata.parcelId,
+                parcelId: parcelId,
                 amountTotal: session.amount_total,
                 currency: session.currency,
             });
         }
 
-
+        return res.status(400).send({
+            message: "Payment not completed",
+            paymentStatus: session.payment_status,
+        });
 
     } catch (error) {
         console.error("Payment Route Error:", error);
@@ -569,10 +739,15 @@ app.patch("/payment-section", async (req, res) => {
 // parcel racking id gate
 
 app.get("/tracking/:id/log", async (req, res) => {
-    const trackingId = req.params.id
-    const query = { trackingId }
-    const result = await trackingsCollaction.find(query).toArray()
-    res.send(result)
+    try {
+        const trackingId = req.params.id
+        const query = { trackingId }
+        const result = await trackingsCollaction.find(query).toArray()
+        res.send(result)
+    } catch (error) {
+        console.error("GET /tracking/:id/log error:", error);
+        res.status(500).send({ message: "Failed to fetch tracking logs", error: error.message });
+    }
 })
 
 app.get("/", (req, res) => {
